@@ -318,44 +318,60 @@ nice -n 10 autoninja -C out/Testing electron -j 16   # 4) 编译
 
 > 注意：`gclient sync` 每次失败会写坏 `.gclient_entries`（重复 key），重跑前先 `rm /root/eb3/.gclient_entries`。
 
-## 13. patch 层的实测结论（2026-12-13 凌晨）
+## 13. patch 层的最终结论（2026-12-14 修正）
 
-用 `ELECTRON_USE_THREE_WAY_MERGE_FOR_PATCHES=1` 打开三方合并后，patch 应用从"完全跑不动"推进到 **82% 通过**：
+> **重要修正**：本节早前版本曾断言"fork 的 `patches/` 与 `DEPS` 不自洽"。2026-12-14 核对后确认**该结论错误**。
 
-| 仓库 | patch 总数 | 失败 |
-|---|---|---|
-| `src`（chromium） | 165 | **14**（`can_create_window`、`process_singleton`、`feat_*` 等核心） |
-| `src/v8` | 4 | 0 |
-| `boringssl` | 2 | 0 |
-| `devtools-frontend` | 1 | 0 |
-| `ffmpeg` | 1 | 0 |
-| `electron_node` | 62 | **12**（全是 v8 API 适配类） |
-| 其余 | 21 | 0 |
+**核对结果**
 
-**失败根因（已验证，不是猜测）**
+把 fork 的 `patches/` 与上游 `electron/electron` 在 `30c7c64f5`（`DEPS` = `154.0.8023.0`，即本 fork 的 `DEPS` 所指版本）上的 `patches/` 逐个比对：
 
-取 `can_create_window.patch` 的 pre-image blob `c4778f3e…`，对当前源码
-`content/browser/renderer_host/render_frame_host_impl.cc` 算 `git hash-object` 得
-`f4836a76…` —— **哈希不一致**，且 `ls-files --eol` 显示 `w/lf`（不是换行符问题）。
+| 项 | 结果 |
+|---|---|
+| 文件数 | fork 258，上游 258 |
+| 仅 fork 有 / 仅上游有 | 0 / 0 |
+| 内容哈希（`git hash-object`） | **258 个全部一致** |
 
-也就是说：**fork 里 `patches/` 的 patch 与 `DEPS` 锁定的 Chromium 版本不自洽**。
-版本对不上，三方合并也无解。
+也就是说：**fork 的 patch 就是上游 8023 版本的 patch，与 `DEPS` 已经对齐，不需要重新导出。**
 
-**这条路的硬边界**
+**那为什么当时 14 个 patch 失败？**
 
-不能靠"跳过失败 patch"糊过去：`can_create_window`、`process_singleton` 是 Electron 自身 API 的基础，`electron_node` 那 12 个是 node 与 v8 API 的适配，缺了直接编译不过。强行 `gn gen` 会在 `third_party/electron_node/node.gni` 报冲突标记残留（已证实）。
+不是 patch 的问题，是**源码版本**的问题：
 
-**下一步（新方向，比换机器更值得先试）**
+1. 最初用 `git clone --depth 1 --branch 154.0.8023.0` 得到的是 GitHub 镜像上的 `4a5d512`；
+2. `gclient` 按 `DEPS` 实际 checkout 的是 `39bbc956a4`（`Revert "Only preload SwiftShader..."`）；
+3. 两者文件内容不同，patch 的 pre-image blob 只与其中之一匹配 → 出现 `c4778f3e vs f4836a76` 的哈希差异；
+4. 后来又整体换成 `154.0.8015.0` 源码，与 8023 的 patch 差距更大。
 
-拿上游 `electron/electron` 对应 tag 的 `patches/` 与 fork 的 `patches/` 对比，确认 fork 的 patch 是否滞后于 `DEPS`：
+**正确流程（下次直接照做）**
 
 ```bash
-git clone --depth 1 --branch <对应版本 tag> https://github.com/electron/electron /tmp/electron-upstream
-diff -rq /tmp/electron-upstream/patches /root/eb3/src/electron/patches
+# 1) 用 DEPS 指定的 revision，让 gclient 自己 checkout，不要手工指定 tag
+gclient config --name src/electron --unmanaged https://github.com/maintell/electron-fp
+gclient sync --no-history --jobs 2     # 网络差时用 --jobs 1
+
+# 2) patch 由 DEPS 的 apply_patches 钩子自动应用，不需要手工 apply_all_patches
+#    若需手工：ELECTRON_USE_THREE_WAY_MERGE_FOR_PATCHES=1 python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
 ```
 
-- 若差异大 → 用上游 patch 覆盖 fork 的 `patches/chromium`、`patches/node`，再跑 `apply_all_patches.py`
-- 若差异小 → 说明 fork 的 `DEPS` 与 patch 本身就不同步，需要先修 fork（把 DEPS 回退到 patch 对应版本，或重新导出 patch）
+**升级 Chromium 时怎么让 patch 跟上**
+
+fork 的 `patches/` 是上游对应版本的副本，升级只需同步上游：
+
+```bash
+git clone --filter=blob:none --no-checkout https://github.com/electron/electron /tmp/electron-upstream
+git -C /tmp/electron-upstream fetch --depth 1 origin <上游 bump 到目标 Chromium 的 commit>
+# 对比后覆盖
+```
+
+**不要再做的事**
+
+- ❌ 用 `+archive/<sha>.tar.gz` 代替 git checkout（export 过程会改变部分文件的 eol/属性，导致 patch 上下文失配）
+- ❌ 手工 `git apply` 全量 patch 后再改源码（只会产生冲突标记残留，最终要 14 类补丁去擦屁股）
+
+**这条路的硬边界（保留）**
+
+若确实只能走 archive：patch 冲突不能靠"跳过"糊过去（`can_create_window`、`process_singleton` 是 Electron API 的基础，node 那十几个是 v8 适配），必须按 `script/linux-build-fixup.py` 逐类修复，代价约 11 小时（见第 14 节）。
 
 ## 14. 编译成功（2026-12-13 23:10）
 
